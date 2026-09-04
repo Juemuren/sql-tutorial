@@ -145,6 +145,7 @@ DuckDB 支持变量功能。
 使用 `getvariable()` 获取变量
 
 ```sql
+-- sql/query_chips.sql
 SELECT *
 FROM file
 WHERE name LIKE getvariable('filter')
@@ -170,6 +171,7 @@ DuckDB 也支持读取环境变量，在 CLI 里这通常比 `getvariable()` 更
 使用 `getenv()` 获取环境变量
 
 ```sql
+-- sql/query_chips.sql
 SELECT *
 FROM file
 WHERE name LIKE getenv('filter')
@@ -303,9 +305,7 @@ duckdb data/chips.csv \
 DROP TABLE IF EXISTS db.chips;
 ```
 
-不过这么做有一点风险：如果数据库中的数据已经被更新但还未导出，那么再次导入时这些数据就丢失了。
-
-另外，同一个数据库里可以存在多张表。比如可以把 `data/depot.csv` 也导入数据库，方法是完全一样的——只要表名不重复就行。
+不过这么做有一点风险：如果在删除成功后，导入成功前发生了错误，那么这个数据库就被清空了。[后续](#事务) 会提到如何用事务避免这种情况发生。
 
 ### DB 导出 CSV
 
@@ -315,19 +315,19 @@ DROP TABLE IF EXISTS db.chips;
 duckdb data/data.db -c "SELECT * FROM chips"
 ```
 
-然后，查询的结果可以重新导出为 CSV 文件
-
-```sh
-duckdb data/data.db --csv -c "SELECT * FROM chips" > data/chips.csv
-```
-
-另外，如果 SQL 脚本中已经硬编码了 `FROM file`，但希望复用相同的查询逻辑，那么可以通过 `CREATE TEMP VIEW file AS SELECT * FROM chips` 从 `chips` 表中创建一个名为 `file` 的临时视图，并通过 `-cmd` 参数让其在查询前先运行
+如果 SQL 脚本中已经硬编码了 `FROM file`，且不想修改脚本，那么可以通过 `CREATE TEMP VIEW file AS SELECT * FROM chips` 从 `chips` 表中创建一个名为 `file` 的临时视图，并通过 `-cmd` 参数让其在查询前先运行
 
 ```sh
 duckdb data/data.db \
     -cmd "CREATE TEMP VIEW file AS SELECT * FROM chips" \
     -cmd "SET VARIABLE chip_type = '大'" \
     -f sql/query_group_chips.sql
+```
+
+查询的结果可以重新导出为 CSV 文件
+
+```sh
+duckdb data/data.db --csv -c "SELECT * FROM chips" > data/chips.csv
 ```
 
 ## 更新
@@ -360,6 +360,7 @@ RETURNING *;
 为了让脚本便于应用在不同的职业、芯片类型和数量上，我们可以使用变量代替那些硬编码的值
 
 ```sql
+-- sql/update_chips.sql
 UPDATE chips
 SET count = count + getvariable('increment')
 WHERE
@@ -408,6 +409,117 @@ duckdb data/data.db \
 
 ### 条件表达式
 
+条件表达式使用 `CASE ... WHEN ... END` 代码块，通常写在 `SELECT` 中。
+
+一种常见的用法是
+
+```sql
+SELECT
+    -- ...
+    CASE chip_type
+        WHEN '双' THEN '大' ELSE chip_type
+    END AS converted_chip_type
+    -- ...
+FROM file
+-- ...
+```
+
+当 `CASE` 后的值匹配 `WHEN` 后的条件时返回 `THEN` 后的值，否则返回 `ELSE` 后的值。
+
+具体到上面的例子，这表示查询到的 `chip_type` 如果等于 `双`，那么返回 `大`，否则返回原先的值。
+
+`AS` 用于给转换后的结果定义别名，方便后续使用。
+
+另一种常见的用法是
+
+```sql
+SELECT
+    -- ...
+    CASE
+        WHEN prof IN ('先锋', '辅助') THEN '先锋 + 辅助'
+        WHEN prof IN ('狙击', '术师') THEN '狙击 + 术师'
+        WHEN prof IN ('近卫', '特种') THEN '近卫 + 特种'
+        WHEN prof IN ('重装', '医疗') THEN '重装 + 医疗'
+    END AS prof_group
+    -- ...
+FROM file
+-- ...
+```
+
+用多个 `WHEN` 语句定义多个条件，每个条件都用 `IN` 判断值是否属于给定的集合，如果属于就返回 `THEN` 后的值。
+
+具体到上面的例子，这表示查询到的 `prof`
+
+- 如果等于 `先锋` 或 `辅助`，那么返回 `先锋 + 辅助`
+- 如果等于 `狙击` 或 `术师`，那么返回 `狙击 + 术师`
+- 如果等于 `近卫` 或 `特种`，那么返回 `近卫 + 特种`
+- 如果等于 `重装` 或 `医疗`，那么返回 `重装 + 医疗`
+
+### 分组与聚合
+
+分组使用 `GROUP BY`
+
+```sql
+SELECT
+    chip_type,
+    ... AS prof_group,
+    sum(count)
+FROM file
+GROUP BY prof_group, chip_type
+-- ...
+```
+
+`GROUP BY prof_group, chip_type` 表示将 `prof_group` 和 `chip_type` 都相同的数据放入同一组中。
+
+但分组带来了一个问题：当多个原始条目被放入同一组时，如果除了用于分组的字段外还有别的字段想要显示，那么这个字段该如何处理？比如上例 `prof_group` 和 `chip_type` 用于分组，但 `count` 也在 `SELECT` 中出现，而组内可能存在多个 `count`。
+
+聚合函数就用来解决这个问题，把可能存在的多个 `count` 转为单个值，比如上例的 `sum()` 是对其求和。
+
+DuckDB 提供了非常多种聚合函数，这里只列举最常用的
+
+- `count()` 计数，即这个字段在组内出现一次就加一
+- `sum()` 求和，即把组内这个字段的值相加
+- `max() / min() / avg() / median()` 最大值 / 最小值 / 平均值 / 中位数，即求组内这个字段的统计量
+
+聚合后的结果可以再次被筛选。此时需要使用 `HAVING` 而非 `WHERE`，但筛选条件的写法是一样的
+
+```sql
+SELECT
+    prof,
+    ... AS converted_chip_type,
+    sum(...) AS converted_count
+FROM file
+GROUP BY prof, converted_chip_type
+HAVING
+    (converted_chip_type = '小' AND converted_count < 5)
+    OR (converted_chip_type = '大' AND converted_count < 8)
+```
+
+### 例子一：查询分组的芯片
+
+游戏内的每个芯片副本都可能掉落两种职业的芯片，并且这两种芯片之间可以互相转换。因此，如果我们想知道分组后的芯片数量是多少，可以使用如下的查询
+
+```sql
+SELECT
+    chip_type,
+    CASE
+        WHEN prof IN ('先锋', '辅助') THEN '先锋 + 辅助'
+        WHEN prof IN ('狙击', '术师') THEN '狙击 + 术师'
+        WHEN prof IN ('近卫', '特种') THEN '近卫 + 特种'
+        WHEN prof IN ('重装', '医疗') THEN '重装 + 医疗'
+    END AS prof_group,
+    sum(count) AS group_count
+FROM file
+WHERE chip_type = getvariable('chip_type')
+GROUP BY prof_group, chip_type
+ORDER BY group_count DESC;
+```
+
+- `CASE` 按游戏内的逻辑将芯片分组
+- `GROUP BY` 将 `prof_group` 和 `chip_type` 相同的数据放入同一组，然后 `sum()` 把组内的芯片数量相加
+
+### 例子二：查询短缺的芯片
+
 游戏内精一一个六星干员需要 `5` 个小芯片，精二一个六星干员需要 `4` 个双芯片，而每个双芯片需要 `2` 个大芯片进行合成。因此，如果我们想知道哪个职业的新六星无法立即精二，可以使用如下的查询
 
 ```sql
@@ -428,40 +540,9 @@ HAVING
     OR (converted_chip_type = '大' AND converted_count < 8)
 ```
 
-其中
-
-- `CASE` 是条件表达式，当值匹配 `WHEN` 时返回 `THEN`，否则返回 `ELSE`。第一个 `CASE` 将类型 `双` 转为 `大`，第二个 `CASE` 将双芯片的数量折算为大芯片的数量
-- `sum()` 是聚合函数，将折算后的双芯片数量加到大芯片数量上
-- `GROUP BY` 将 `prof` 和 `converted_chip_type` 相同的数据放入同一组
-- `HAVING` 用于筛选聚合后的数据
-
-### 分组和聚合
-
-游戏内的每个芯片副本都可能掉落两种职业的芯片，并且这两种芯片之间可以互相转换。因此，如果我们想知道分组后的芯片数量是多少，可以使用如下的查询
-
-```sql
-SELECT
-    chip_type,
-    CASE
-        WHEN prof IN ('先锋', '辅助') THEN '先锋 + 辅助'
-        WHEN prof IN ('狙击', '术师') THEN '狙击 + 术师'
-        WHEN prof IN ('近卫', '特种') THEN '近卫 + 特种'
-        WHEN prof IN ('重装', '医疗') THEN '重装 + 医疗'
-    END AS prof_group,
-    sum(count) AS group_count
-FROM file
-WHERE chip_type = getvariable('chip_type')
-GROUP BY prof_group, chip_type
-ORDER BY group_count DESC;
-```
-
-其中
-
-- `CASE` 依次检查各个 `WHEN` 条件
-- `IN` 用于判断值是否属于给定的集合
-- `THEN` 用于返回对应的分组名称
-- `sum()` 是聚合函数，用于计算每组的 `count` 总和
-- `GROUP BY` 将 `prof_group` 和 `chip_type` 相同的数据放入同一组
+- 第一个 `CASE` 将类型 `双` 转为 `大`，第二个 `CASE` 将双芯片的数量折算为大芯片的数量
+- `GROUP BY` 将 `prof` 和 `converted_chip_type` 相同的数据放入同一组，然后 `sum()` 把折算后的双芯片数量和大芯片数量相加
+- `HAVING` 再对聚合后的数据进行过滤
 
 ## 数据转换
 
@@ -510,7 +591,7 @@ FROM profs
 CROSS JOIN chip_types
 ```
 
-`FROM profs CROSS JOIN chip_types` 会计算笛卡尔积，即把每种职业和每种芯片类型进行组合。`8` 种职业乘以 `3` 种芯片类型，一共得到 `24` 条数据。
+`FROM profs CROSS JOIN chip_types` 会对 `profs` 和 `chip_types` 计算笛卡尔积，即把每种职业和每种芯片类型进行组合。`8` 种职业乘以 `3` 种芯片类型，一共得到 `24` 条数据。
 
 ### 进行相关标量子查询
 
@@ -536,7 +617,7 @@ ORDER BY profs.prof_sort, chip_types.type_sort;
 - `||` 用于连接字符串
 - `coalesce()` 返回参数中第一个不是 `NULL` 的值
 
-括号中的 `SELECT` 是一个相关标量子查询，它引用外层查询当前行的 `profs.prof` 和 `chip_types.name_suffix`，将二者连接成完整的物品名称，再从 `file` 中查询数量。
+括号中的 `SELECT` 是一个相关标量子查询，它引用外层查询的当前行的 `profs.prof` 和 `chip_types.name_suffix`，将二者连接成完整的物品名称，再从 `file` 中查询数量。
 
 标量子查询最多只能返回一个值，因此会出现三种情况
 
@@ -550,7 +631,19 @@ ORDER BY profs.prof_sort, chip_types.type_sort;
 
 在将 CSV 导入数据库的章节，我们做了一件很有争议的事情：在创建新表前删除旧表。如果在导入的过程中发生了错误，那么这可能会产生一些意外结果——比如数据库被清空了。虽然 CSV 文件仍然完好，我们可以重新导入，但发生这种事情终究是不好的。
 
-我们可以使用事务避免这一情况。事务中的语句要么全部成功并通过 `COMMIT` 提交，要么在发生错误后通过 `ROLLBACK` 撤销。例如，可以把删除、创建和导入放在同一个事务中
+我们可以使用事务避免这一情况。事务中的语句要么全部成功并提交，要么发生错误并撤销。
+
+通过 `BEGIN TRANSACTION; ... COMMIT;` 定义事务
+
+```sql
+BEGIN TRANSACTION;
+
+-- ...
+
+COMMIT;
+```
+
+把删除、创建和导入放在同一个事务中，这样如果创建表或导入数据失败，可以回滚整个事务，避免发生旧表已被删除而新表未正确写入的情况。
 
 ```sql
 BEGIN TRANSACTION;
@@ -573,5 +666,3 @@ FROM file;
 
 COMMIT;
 ```
-
-用 CLI 执行脚本时，未提交的事务会在连接因错误关闭后自动回滚；在交互式会话里则需要显式执行 `ROLLBACK`。这样，如果创建表或导入数据失败，可以回滚整个事务，避免发生旧表已被删除而新表未正确写入的情况。
